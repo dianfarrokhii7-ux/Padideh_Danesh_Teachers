@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Padideh Danesh Language Center</title>
-<link href="https://fonts.googleapis.com/css2?family=Roboto+Condensed:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700&family=Roboto+Condensed:wght@400;700&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#f3e9e1;--paper:#fdf8f3;--ink:#161212;--red:#98071a;--on:#fff;--line:#c9bcb3;--tag:#f2dcc7}
 [data-t=black]{--bg:#000;--paper:#161618;--ink:#f2f2f2;--red:#b3152a;--line:#48484f;--tag:#2c2c31}
@@ -105,6 +105,15 @@ svg text{font-size:30px!important}
 dialog button,dialog input{min-height:46px}
 }
 @media(max-width:560px){.grid{grid-template-columns:1fr}.s{height:170px}.s b{width:60%;padding:8px 16px}}
+[hidden]{display:none!important}
+.route{font:700 clamp(20px,4vw,32px) Cinzel,serif;letter-spacing:7px;color:var(--red)}
+body.out #add,body.out #list,body.out #logout{display:none}
+#auth{display:grid;gap:10px;width:min(320px,100%)}
+#auth input:not([type=checkbox]){padding:12px;border:1px solid var(--line);border-radius:9px;background:none}
+.item{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:10px 0}
+.item span{flex:1;min-width:150px;overflow-wrap:anywhere}
+.msg h3{margin-top:18px}
+@media(max-width:760px){#logout,#panel{grid-column:1/-1;min-height:44px}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -115,6 +124,8 @@ dialog button,dialog input{min-height:46px}
   <button class="btn" id="add">＋ Add lesson</button>
   <nav id="list"></nav>
   <div id="status" aria-live="polite"></div>
+  <button class="ghost" id="panel" hidden>👑 Manager panel</button>
+  <button class="ghost" id="logout">Log out</button>
   <button class="ghost" id="set">⚙ Settings</button>
 </aside>
 <main id="main"></main>
@@ -125,106 +136,92 @@ const SB_URL = "https://ocnetosfhdloqaatpvrw.supabase.co";
 const SB_KEY = "sb_publishable_4dd1-04AlMoxBNZeZOPdMg_YEY8Gpoo";
 
 const $ = s => document.querySelector(s), dlg = $('#dlg'), main = $('#main');
-const enc = new TextEncoder(), dec = new TextDecoder();
-const b64 = a => btoa(Array.from(new Uint8Array(a), c => String.fromCharCode(c)).join(''));
-const un = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const status = t => $('#status').textContent = t;
-let lessons = {}, cur = null, timer = 0, queue = Promise.resolve();
-async function rpc(fn, body = {}) {
-  const r = await fetch(SB_URL.replace(/\/$/, '') + '/rest/v1/rpc/' + fn, {method: 'POST', headers: {apikey: SB_KEY, 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  if (!r.ok) throw Error('Server error. Check your internet and setup.');
-  return r.json();
+const esc = t => String(t).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+let me = null, cur = null, timer = 0, dirty = false, queue = Promise.resolve(), token = '';
+try { token = localStorage.pdToken || ''; } catch {}
+const setToken = t => { token = t; try { localStorage.pdToken = t; } catch {} };
+async function api(action, p = {}) {
+  const r = await fetch(SB_URL + '/rest/v1/rpc/api', {method: 'POST', headers: {apikey: SB_KEY, 'Content-Type': 'application/json'}, body: JSON.stringify({p_action: action, p: {...p, t: token || null}})});
+  const j = await r.json();
+  if (!r.ok) throw Error(j.message || 'Server error');
+  return j;
 }
-async function makeToken(pass, salt) {
-  const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']);
-  return b64(await crypto.subtle.deriveBits({name: 'PBKDF2', salt: new Uint8Array([...salt, 1]), iterations: 150000, hash: 'SHA-256'}, base, 256));
-}
-async function load() {
-  try {
-    if (SB_URL) lessons = await rpc('list_lessons');
-    else { lessons = JSON.parse(localStorage.pd || '{}'); status('Saved on this device only'); }
-  } catch { status('Could not load lessons. Check your internet.'); }
-  drawList();
-}
-async function put(id, rec, token) {
-  if (SB_URL) { if (!await rpc('save_lesson', {p_id: id, p_name: rec.name, p_salt: rec.salt, p_iv: rec.iv, p_data: rec.data, p_token: token})) throw 0; }
-  else { const all = JSON.parse(localStorage.pd || '{}'); all[id] = rec; localStorage.pd = JSON.stringify(all); }
-  lessons[id] = rec;
-}
-async function makeKey(pass, salt) {
-  const base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256'}, base, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
-}
-function save(c = cur) {
-  clearTimeout(timer); timer = 0;
-  const plain = enc.encode(JSON.stringify(c.data));
-  return queue = queue.then(async () => {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = await crypto.subtle.encrypt({name: 'AES-GCM', iv}, c.key, plain);
-    await put(c.id, {name: c.name, salt: c.salt, iv: b64(iv), data: b64(data)}, c.token);
-    status(SB_URL ? 'Saved ✓' : 'Saved (this device only) ✓');
-  }).catch(() => status('Not saved! Check your internet or storage.'));
-}
-const flush = () => timer && save();
+const run = async fn => { try { await fn(); } catch (e) { status(e.message); alert(e.message); } };
 
-function removeLesson() {
-  const c = cur;
-  ask('Delete lesson', '<p>This cannot be undone. Enter the lesson password.</p>' + passField, 'Delete', async f => {
-    const l = lessons[c.id];
-    try { await crypto.subtle.decrypt({name: 'AES-GCM', iv: un(l.iv)}, await makeKey(f.p.value, un(l.salt)), un(l.data)); }
-    catch { throw Error('Wrong password'); }
-    clearTimeout(timer); timer = 0;
-    await queue;
-    if (SB_URL) { if (!await rpc('delete_lesson', {p_id: c.id, p_token: c.token})) throw Error('Not deleted'); }
-    else { const all = JSON.parse(localStorage.pd || '{}'); delete all[c.id]; localStorage.pd = JSON.stringify(all); }
-    delete lessons[c.id];
-    cur = null; home(); status('Lesson deleted');
-  });
-}
-function drawList() {
-  if ($('#count')) $('#count').textContent = Object.keys(lessons).length;
-  $('#list').replaceChildren(...Object.entries(lessons).map(([id, l]) => {
-    const b = document.createElement('button');
-    b.textContent = l.name; b.dir = 'auto'; b.className = cur?.id === id ? 'on' : '';
-    b.onclick = () => openLesson(id);
-    return b;
-  }));
-}
-function ask(title, fields, ok, run) {
+function ask(title, fields, ok, go) {
   dlg.innerHTML = `<form><h3>${title}</h3>${fields}<p role="alert"></p><div class="row"><button class="btn">${ok}</button><button type="button" class="ghost">Cancel</button></div></form>`;
   const f = dlg.firstChild;
-  f.querySelector('.ghost').onclick = () => dlg.close();
+  f.querySelector('.row .ghost').onclick = () => dlg.close();
   f.onsubmit = async e => {
     e.preventDefault();
-    const btn = f.querySelector('.btn'); btn.disabled = true;
-    try { await run(f); dlg.close(); }
-    catch (x) { f.querySelector('p').textContent = x.message || 'Something went wrong'; btn.disabled = false; }
+    const b = f.querySelector('.btn'); b.disabled = true;
+    try { await go(f); dlg.close(); } catch (x) { f.querySelector('p').textContent = x.message; b.disabled = false; }
   };
   dlg.showModal();
 }
-const passField = '<input name="p" type="password" placeholder="Password" required minlength="4">';
+const field = (n, label, type = 'password') => `<input name="${n}" type="${type}" placeholder="${label}" aria-label="${label}" required>`;
 
-$('#add').onclick = () => ask('Add lesson', '<input name="n" placeholder="Teacher name" required>' + passField, 'Create lesson', async f => {
-  const name = f.n.value.trim();
-  if (!name) throw Error('Enter the teacher name');
-  await flush();
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const c = {id: 'l' + Date.now() + Math.floor(Math.random() * 1e4), name, salt: b64(salt), key: await makeKey(f.p.value, salt), token: await makeToken(f.p.value, salt), data: {teacher: name}};
-  await save(c);
-  if (!lessons[c.id]) throw Error('The lesson was not saved');
-  cur = c; drawList(); showSheet();
+function save() {
+  clearTimeout(timer);
+  const c = cur;
+  if (!c?.edit) return queue;
+  const body = {id: c.id, pass: c.pass, data: {...c.data}, msg: c.msg};
+  return queue = queue.then(async () => { await api('save', body); dirty = false; status('Saved ✓'); })
+    .catch(e => status('Not saved! ' + e.message));
+}
+async function leave() {
+  if (dirty) await save();
+  if (dirty && !confirm('Changes are not saved. Leave anyway?')) return false;
+  dirty = false; cur = null; return true;
+}
+async function refresh() {
+  me = await api('me');
+  document.body.classList.remove('out');
+  $('#panel').hidden = !me.manager;
+  drawList();
+}
+function drawList() {
+  $('#list').replaceChildren(...(me?.lessons || []).map(l => {
+    const b = document.createElement('button');
+    b.textContent = l.name; b.dir = 'auto'; b.className = cur?.id === l.id ? 'on' : '';
+    b.onclick = () => openLesson(l.id);
+    return b;
+  }));
+}
+const openLesson = id => run(async () => {
+  if (!await leave()) return;
+  const l = await api('open', {id});
+  cur = {id, name: l.name, data: l.data, msg: l.msg || '', edit: !!me.manager, pass: ''};
+  status(''); drawList(); showSheet();
 });
 
-function openLesson(id) {
-  ask('Open lesson', passField, 'Enter', async f => {
-    await flush(); await queue;
-    await load();
-    const l = lessons[id]; if (!l) throw Error('Lesson not found');
-    const key = await makeKey(f.p.value, un(l.salt));
-    let data;
-    try { data = JSON.parse(dec.decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: un(l.iv)}, key, un(l.data)))); }
-    catch { throw Error('Wrong password'); }
-    cur = {id, name: l.name, salt: l.salt, key, token: await makeToken(f.p.value, un(l.salt)), data}; drawList(); showSheet();
+$('#add').onclick = async () => {
+  await run(refresh);
+  if (!me.manager && !(me.teacher && me.approved)) return alert(me.teacher ? 'Please wait for the manager to approve your account.' : 'Only approved teacher accounts can create lessons.');
+  ask('Add lesson', field('n', 'Teacher name', 'text') + field('p', 'Lesson password (4+)'), 'Create lesson', async f => {
+    if (!await leave()) return;
+    const {id} = await api('create', {name: f.n.value, pass: f.p.value});
+    await refresh();
+    const l = await api('open', {id});
+    cur = {id, name: l.name, data: l.data, msg: '', edit: true, pass: f.p.value};
+    drawList(); showSheet();
+  });
+};
+const unlock = () => ask('Edit lesson', field('p', 'Lesson password'), 'Unlock', async f => {
+  const r = await api('unlock', {id: cur.id, pass: f.p.value});
+  Object.assign(cur, {edit: true, pass: f.p.value, data: r.data, msg: r.msg});
+  showSheet();
+});
+const repass = () => ask('Change lesson password', (me.manager ? '' : field('o', 'Current password')) + field('n', 'New password (4+)'), 'Change password', async f => {
+  await api('repass', {id: cur.id, pass: f.o?.value || '', new: f.n.value});
+  cur.pass = f.n.value; status('Password changed ✓');
+});
+function removeLesson(id) {
+  ask('Delete lesson', '<p>This cannot be undone.</p>' + (me.manager ? '' : field('p', 'Lesson password')), 'Delete', async f => {
+    clearTimeout(timer); await queue;
+    await api('delete', {id, pass: f.p?.value || ''});
+    dirty = false; cur = null; await refresh(); home(); status('Lesson deleted');
   });
 }
 
@@ -247,15 +244,20 @@ function showSheet() {
   <path d="M950 74h14v14h-14zM978 80h14v14h-14zM964 92h14v14h-14z" fill="#fff"/>
   ${tag(8,'Start 1')}${tag(886,'Final 15')}</svg>
   <div class="grid">${Array.from({length: 15}, (_, i) => `<div class="s" style="animation-delay:${i*60}ms"><b>SESSION ${i+1}</b><textarea dir="auto" data-k="s${i+1}" aria-label="Session ${i+1}"></textarea></div>`).join('')}</div></div>
-  <div class="msg"><b>Message to the manager</b><textarea dir="auto" data-k="msg" placeholder="Write your message"></textarea><button class="btn" id="send">Send message</button> <button class="ghost" id="del">🗑 Delete this lesson</button></div>`;
+  <div class="msg">${cur.edit ? `<b>Message to the manager</b><textarea dir="auto" id="msg" placeholder="Write your message">${esc(cur.msg)}</textarea>
+  <button class="btn" id="save">💾 Save</button> <button class="ghost" id="pw">🔑 Change password</button> <button class="ghost" id="del">🗑 Delete this lesson</button>` : '<button class="btn" id="edit">✏️ Edit (password needed)</button>'}</div>`;
+  const changed = () => { dirty = true; status('Saving…'); clearTimeout(timer); timer = setTimeout(save, 900); };
   main.querySelectorAll('[data-k]').forEach(el => {
     const k = el.dataset.k, prop = el.type === 'checkbox' ? 'checked' : 'value';
     el[prop] = cur.data[k] ?? (prop === 'checked' ? false : '');
-    el.oninput = () => { cur.data[k] = el[prop]; status('Saving…'); clearTimeout(timer); timer = setTimeout(save, 700); };
+    el.disabled = !cur.edit;
+    el.oninput = () => { cur.data[k] = el[prop]; changed(); };
   });
-  $('#send').onclick = () => save();
+  if (cur.edit) {
+    $('#msg').oninput = e => { cur.msg = e.target.value; changed(); };
+    $('#save').onclick = save; $('#pw').onclick = repass; $('#del').onclick = () => removeLesson(cur.id);
+  } else $('#edit').onclick = unlock;
   if (matchMedia('(max-width:760px)').matches) main.scrollIntoView();
-  $('#del').onclick = removeLesson;
 }
 
 $('#set').onclick = () => {
@@ -265,23 +267,57 @@ $('#set').onclick = () => {
 };
 function theme(t) { document.documentElement.dataset.t = t; try { localStorage.pdTheme = t; } catch {} }
 try { theme(localStorage.pdTheme || ''); } catch {}
-window.addEventListener('pagehide', flush);
-document.addEventListener('visibilitychange', () => document.hidden && flush());
 function home() {
-  flush(); cur = null; drawList();
   const today = new Date().toLocaleDateString('en-GB', {weekday: 'long', day: 'numeric', month: 'long'});
-  main.innerHTML = `<div class="hero"><div class="orbit"><div class="logo"></div></div><h1>PADIDEH DANESH</h1><p>English Language Center</p>
-  <div class="words" aria-hidden="true"><div>Learn English<br>Speak with confidence<br>Grow every session</div></div>
-  <button class="btn big" id="start">＋ Add lesson</button>
-  <div class="steps"><div><i>🔐</i><b>Create your lesson</b><br>Name and password</div><div><i>🗓️</i><b>Plan 15 sessions</b><br>Saved automatically</div><div><i>💬</i><b>Message the manager</b><br>Inside your lesson</div></div>
-  <p>${today} | Lessons: <b id="count">${Object.keys(lessons).length}</b></p></div>`;
+  const note = me.manager ? 'Signed in as manager' : me.teacher ? (me.approved ? 'Approved teacher' : 'Waiting for manager approval') : 'Viewer account';
+  main.innerHTML = `<div class="hero"><div class="orbit"><div class="logo"></div></div><h1>PADIDEH DANESH</h1><div class="route">ROUTE PLANNING</div><p>English Language Center</p>
+  <p><b>${esc(me.name)}</b> | ${note}</p><button class="btn big" id="start">＋ Add lesson</button>
+  <div class="steps"><div><i>🔐</i><b>Create your lesson</b><br>For approved teachers</div><div><i>🗓️</i><b>Plan 15 sessions</b><br>Everyone can view</div><div><i>💬</i><b>Message the manager</b><br>Inside your lesson</div></div>
+  <p>${today} | Lessons: <b>${me.lessons.length}</b></p></div>`;
   $('#start').onclick = () => $('#add').click();
 }
+function auth() {
+  me = null; cur = null; dirty = false; document.body.classList.add('out'); drawList();
+  main.innerHTML = `<div class="hero"><div class="orbit"><div class="logo"></div></div><h1>PADIDEH DANESH</h1><div class="route">ROUTE PLANNING</div>
+  <form id="auth">${field('u', 'Username', 'text')}${field('p', 'Password')}<label><input type="checkbox" name="teacher"> I am a teacher (for new accounts)</label>
+  <button class="btn" value="login">Log in</button><button class="ghost" value="register">Create account</button><p role="alert"></p></form></div>`;
+  const f = $('#auth');
+  f.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      setToken('');
+      setToken((await api(e.submitter?.value || 'login', {u: f.u.value, p: f.p.value, teacher: f.teacher.checked})).t);
+      await refresh(); home();
+    } catch (x) { f.querySelector('p').textContent = x.message; }
+  };
+}
+const panel = () => run(async () => {
+  if (!await leave()) return;
+  await refresh(); if (!me.manager) return home();
+  const btn = (a, id, t) => `<button class="ghost" data-a="${a}" data-id="${id}">${t}</button>`;
+  const row = u => `<div class="item"><span><b>${esc(u.name)}</b> ${u.manager ? '(manager)' : u.teacher ? (u.approved ? '(teacher)' : '(waiting)') : '(viewer)'}</span>
+    ${u.teacher && !u.approved && !u.manager ? btn('approve', u.id, '✅ Approve') : ''}${u.manager ? '' : btn('remove', u.id, u.teacher && !u.approved ? 'Reject' : 'Remove')}</div>`;
+  const waiting = me.users.filter(u => u.teacher && !u.approved);
+  main.innerHTML = `<div class="msg"><h2>Manager panel</h2><h3>Waiting for approval (${waiting.length})</h3>${waiting.map(row).join('') || '<p>No requests</p>'}
+  <h3>Lessons and messages</h3>${me.lessons.map(l => `<div class="item"><span><b>${esc(l.name)}</b><br>${esc(l.msg || 'No message')}</span>${btn('open', l.id, 'Open')}${btn('del', l.id, 'Delete')}</div>`).join('') || '<p>No lessons</p>'}
+  <h3>All accounts</h3>${me.users.map(row).join('')}</div>`;
+  main.querySelectorAll('[data-a]').forEach(b => b.onclick = () => {
+    const {a, id} = b.dataset;
+    if (a === 'open') return openLesson(id);
+    if (a === 'del') return removeLesson(id);
+    if (a === 'remove' && !confirm('Remove this account?')) return;
+    run(async () => { await api(a, {uid: id}); panel(); });
+  });
+});
+$('#panel').onclick = panel;
+$('#logout').onclick = () => run(async () => { if (!await leave()) return; await api('logout').catch(() => {}); setToken(''); status(''); auth(); });
 const side = $('aside .logo');
-side.onclick = home; side.setAttribute('role', 'button'); side.setAttribute('aria-label', 'Home'); side.tabIndex = 0;
-side.onkeydown = e => e.key === 'Enter' && home();
-home();
-load();
+side.onclick = () => run(async () => { if (me && await leave()) { await refresh(); home(); } });
+side.setAttribute('role', 'button'); side.setAttribute('aria-label', 'Home'); side.tabIndex = 0;
+side.onkeydown = e => e.key === 'Enter' && side.onclick();
+document.addEventListener('visibilitychange', () => document.hidden && dirty && save());
+addEventListener('beforeunload', e => dirty && e.preventDefault());
+(async () => { if (token) try { await refresh(); return home(); } catch {} auth(); })();
 </script>
 </body>
 </html>
